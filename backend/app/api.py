@@ -1,9 +1,10 @@
 from datetime import datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Cookie, Depends, Query, Response
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.db.session import get_db
 from app.dependencies import current_user
 from app.models import Account, User
@@ -20,6 +21,7 @@ from app.schemas import (
     Page,
     RegisterRequest,
     SummaryRead,
+    TokenResponse,
     TransactionCreate,
     TransactionResult,
     TransactionUpdate,
@@ -28,6 +30,7 @@ from app.schemas import (
 from app.services import AuthService, FinanceService
 
 router = APIRouter(prefix="/api/v1")
+REFRESH_COOKIE = "finance_refresh_token"
 PageNumber = Annotated[int, Query(ge=1)]
 PageSize = Annotated[int, Query(ge=1, le=100)]
 
@@ -38,8 +41,49 @@ def register(payload: RegisterRequest, db: Session = Depends(get_db)) -> User:
 
 
 @router.post("/auth/login", response_model=LoginResponse, tags=["认证"])
-def login(payload: LoginRequest, db: Session = Depends(get_db)) -> LoginResponse:
-    return AuthService(db).login(payload.username, payload.password)
+def login(
+    payload: LoginRequest, response: Response, db: Session = Depends(get_db)
+) -> LoginResponse:
+    result, refresh_token = AuthService(db).login(payload.username, payload.password)
+    response.set_cookie(
+        REFRESH_COOKIE,
+        refresh_token,
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite="lax",
+        path="/api/v1/auth",
+    )
+    return result
+
+
+@router.post("/auth/refresh", response_model=TokenResponse, tags=["认证"])
+def refresh(
+    response: Response,
+    refresh_token: str | None = Cookie(default=None, alias=REFRESH_COOKIE),
+    db: Session = Depends(get_db),
+) -> TokenResponse:
+    result, new_token = AuthService(db).refresh(refresh_token)
+    response.set_cookie(
+        REFRESH_COOKIE,
+        new_token,
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite="lax",
+        path="/api/v1/auth",
+    )
+    return result
+
+
+@router.post("/auth/logout", status_code=204, tags=["认证"])
+def logout(
+    response: Response,
+    refresh_token: str | None = Cookie(default=None, alias=REFRESH_COOKIE),
+    db: Session = Depends(get_db),
+) -> Response:
+    AuthService(db).logout(refresh_token)
+    response.delete_cookie(REFRESH_COOKIE, path="/api/v1/auth")
+    response.status_code = 204
+    return response
 
 
 @router.get("/auth/me", response_model=UserRead, tags=["认证"])

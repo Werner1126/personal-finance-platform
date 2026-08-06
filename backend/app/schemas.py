@@ -37,6 +37,11 @@ class LoginResponse(BaseModel):
     user: UserRead
 
 
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+
 class AccountCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=100)
@@ -154,4 +159,3 @@ class Page(BaseModel):
     page: int
     page_size: int
     total: int
-

@@ -46,6 +46,24 @@ def test_registration_login_and_cross_user_isolation(client: TestClient) -> None
     assert listing.json() == []
 
 
+def test_refresh_token_rotation_and_logout(client: TestClient) -> None:
+    register_and_login(client, "refresh_user")
+    first_cookie = client.cookies.get("finance_refresh_token")
+    assert first_cookie
+
+    refreshed = client.post("/api/v1/auth/refresh")
+    assert refreshed.status_code == 200
+    assert refreshed.json()["access_token"]
+    assert client.cookies.get("finance_refresh_token") != first_cookie
+
+    logout = client.post("/api/v1/auth/logout")
+    assert logout.status_code == 204
+    assert client.cookies.get("finance_refresh_token") is None
+    client.cookies.set("finance_refresh_token", first_cookie, path="/api/v1/auth")
+    rejected = client.post("/api/v1/auth/refresh")
+    assert rejected.status_code == 401
+
+
 def test_transaction_balance_update_delete_and_statistics(client: TestClient) -> None:
     headers = register_and_login(client, "carol")
     account = create_account(client, headers)

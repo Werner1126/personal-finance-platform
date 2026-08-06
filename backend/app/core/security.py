@@ -1,4 +1,6 @@
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from secrets import token_urlsafe
 
 import jwt
 from pwdlib import PasswordHash
@@ -35,3 +37,10 @@ def decode_access_token(token: str) -> tuple[int, int]:
     except (jwt.PyJWTError, KeyError, ValueError) as exc:
         raise AppError(401, "TOKEN_INVALID", "Access token is invalid or expired") from exc
 
+
+def create_refresh_token() -> str:
+    return token_urlsafe(48)
+
+
+def hash_token(token: str) -> str:
+    return sha256(token.encode()).hexdigest()

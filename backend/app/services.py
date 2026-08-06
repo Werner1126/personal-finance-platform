@@ -5,9 +5,16 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.exceptions import AppError, conflict, not_found
-from app.core.security import create_access_token, hash_password, verify_password
-from app.models import Account, Budget, Category, Transaction, User
+from app.core.security import (
+    create_access_token,
+    create_refresh_token,
+    hash_password,
+    hash_token,
+    verify_password,
+)
+from app.models import Account, Budget, Category, RefreshSession, Transaction, User
 from app.repositories import FinanceRepository
 from app.schemas import (
     AccountCreate,
@@ -18,6 +25,7 @@ from app.schemas import (
     LoginResponse,
     RegisterRequest,
     SummaryRead,
+    TokenResponse,
     TransactionCreate,
     TransactionResult,
     TransactionUpdate,
@@ -50,7 +58,7 @@ class AuthService:
         self.db.refresh(user)
         return user
 
-    def login(self, username: str, password: str) -> LoginResponse:
+    def login(self, username: str, password: str) -> tuple[LoginResponse, str]:
         normalized = username.strip().lower()
         user = self.db.scalar(
             select(User).where(or_(User.username == normalized, User.email == normalized))
@@ -59,10 +67,62 @@ class AuthService:
             raise AppError(401, "LOGIN_FAILED", "Invalid credentials")
         if user.status != "active":
             raise AppError(403, "USER_DISABLED", "User is disabled")
-        return LoginResponse(
-            access_token=create_access_token(user.id, user.token_version),
-            user=UserRead.model_validate(user),
+        raw_refresh = create_refresh_token()
+        self.db.add(
+            RefreshSession(
+                user_id=user.id,
+                token_hash=hash_token(raw_refresh),
+                expires_at=datetime.now(UTC) + timedelta(days=settings.refresh_token_days),
+                created_at=datetime.now(UTC),
+            )
         )
+        self.db.commit()
+        return (
+            LoginResponse(
+                access_token=create_access_token(user.id, user.token_version),
+                user=UserRead.model_validate(user),
+            ),
+            raw_refresh,
+        )
+
+    def refresh(self, raw_token: str | None) -> tuple[TokenResponse, str]:
+        if not raw_token:
+            raise AppError(401, "REFRESH_REQUIRED", "Refresh token is required")
+        session = self.db.scalar(
+            select(RefreshSession).where(RefreshSession.token_hash == hash_token(raw_token))
+        )
+        now = datetime.now(UTC)
+        if session is None or session.revoked_at is not None:
+            raise AppError(401, "REFRESH_INVALID", "Refresh token is invalid")
+        expires_at = session.expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=UTC)
+        if expires_at <= now:
+            raise AppError(401, "REFRESH_EXPIRED", "Refresh token has expired")
+        user = self.db.get(User, session.user_id)
+        if user is None or user.status != "active":
+            raise AppError(401, "SESSION_INVALID", "Session is no longer valid")
+        session.revoked_at = now
+        new_raw = create_refresh_token()
+        self.db.add(
+            RefreshSession(
+                user_id=user.id,
+                token_hash=hash_token(new_raw),
+                expires_at=now + timedelta(days=settings.refresh_token_days),
+                created_at=now,
+            )
+        )
+        self.db.commit()
+        return TokenResponse(access_token=create_access_token(user.id, user.token_version)), new_raw
+
+    def logout(self, raw_token: str | None) -> None:
+        if raw_token:
+            session = self.db.scalar(
+                select(RefreshSession).where(RefreshSession.token_hash == hash_token(raw_token))
+            )
+            if session and session.revoked_at is None:
+                session.revoked_at = datetime.now(UTC)
+                self.db.commit()
 
 
 class FinanceService:
