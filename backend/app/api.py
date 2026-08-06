@@ -1,0 +1,196 @@
+from datetime import datetime
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Query, Response
+from sqlalchemy.orm import Session
+
+from app.db.session import get_db
+from app.dependencies import current_user
+from app.models import Account, User
+from app.schemas import (
+    AccountCreate,
+    AccountRead,
+    AccountUpdate,
+    BudgetCreate,
+    BudgetRead,
+    CategoryCreate,
+    CategoryRead,
+    LoginRequest,
+    LoginResponse,
+    Page,
+    RegisterRequest,
+    SummaryRead,
+    TransactionCreate,
+    TransactionResult,
+    TransactionUpdate,
+    UserRead,
+)
+from app.services import AuthService, FinanceService
+
+router = APIRouter(prefix="/api/v1")
+PageNumber = Annotated[int, Query(ge=1)]
+PageSize = Annotated[int, Query(ge=1, le=100)]
+
+
+@router.post("/auth/register", response_model=UserRead, status_code=201, tags=["认证"])
+def register(payload: RegisterRequest, db: Session = Depends(get_db)) -> User:
+    return AuthService(db).register(payload)
+
+
+@router.post("/auth/login", response_model=LoginResponse, tags=["认证"])
+def login(payload: LoginRequest, db: Session = Depends(get_db)) -> LoginResponse:
+    return AuthService(db).login(payload.username, payload.password)
+
+
+@router.get("/auth/me", response_model=UserRead, tags=["认证"])
+def me(user: User = Depends(current_user)) -> User:
+    return user
+
+
+@router.post("/accounts", response_model=AccountRead, status_code=201, tags=["账户"])
+def create_account(
+    payload: AccountCreate,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> object:
+    return FinanceService(db).create_account(user, payload)
+
+
+@router.get("/accounts", response_model=list[AccountRead], tags=["账户"])
+def list_accounts(
+    include_archived: bool = False,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> list[Account]:
+    return FinanceService(db).list_accounts(user, include_archived)
+
+
+@router.patch("/accounts/{account_id}", response_model=AccountRead, tags=["账户"])
+def update_account(
+    account_id: int,
+    payload: AccountUpdate,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> object:
+    return FinanceService(db).update_account(user, account_id, payload)
+
+
+@router.post("/accounts/{account_id}/archive", response_model=AccountRead, tags=["账户"])
+def archive_account(
+    account_id: int,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> object:
+    return FinanceService(db).archive_account(user, account_id)
+
+
+@router.post("/categories", response_model=CategoryRead, status_code=201, tags=["分类"])
+def create_category(
+    payload: CategoryCreate,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> CategoryRead:
+    item = FinanceService(db).create_category(user, payload)
+    return CategoryRead(
+        id=item.id,
+        name=item.name,
+        transaction_type=item.transaction_type,
+        status=item.status,
+        is_system=False,
+    )
+
+
+@router.get("/categories", response_model=list[CategoryRead], tags=["分类"])
+def list_categories(
+    transaction_type: str | None = None,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> list[CategoryRead]:
+    items = FinanceService(db).list_categories(user, transaction_type)
+    return [
+        CategoryRead(
+            id=item.id,
+            name=item.name,
+            transaction_type=item.transaction_type,
+            status=item.status,
+            is_system=item.user_id is None,
+        )
+        for item in items
+    ]
+
+
+@router.post(
+    "/transactions", response_model=TransactionResult, status_code=201, tags=["账目"]
+)
+def create_transaction(
+    payload: TransactionCreate,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> TransactionResult:
+    return FinanceService(db).create_transaction(user, payload)
+
+
+@router.get("/transactions", response_model=Page, tags=["账目"])
+def list_transactions(
+    page: PageNumber = 1,
+    page_size: PageSize = 20,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> Page:
+    items, total = FinanceService(db).list_transactions(
+        user, page, page_size, start_at, end_at
+    )
+    return Page(items=items, page=page, page_size=page_size, total=total)
+
+
+@router.put("/transactions/{transaction_id}", response_model=TransactionResult, tags=["账目"])
+def update_transaction(
+    transaction_id: int,
+    payload: TransactionUpdate,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> TransactionResult:
+    return FinanceService(db).update_transaction(user, transaction_id, payload)
+
+
+@router.delete("/transactions/{transaction_id}", status_code=204, tags=["账目"])
+def delete_transaction(
+    transaction_id: int,
+    version: Annotated[int, Query(ge=1)],
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    FinanceService(db).delete_transaction(user, transaction_id, version)
+    return Response(status_code=204)
+
+
+@router.post("/budgets", response_model=BudgetRead, status_code=201, tags=["预算"])
+def create_budget(
+    payload: BudgetCreate,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> BudgetRead:
+    service = FinanceService(db)
+    service.create_budget(user, payload)
+    return service.list_budgets(user, payload.month)[-1]
+
+
+@router.get("/budgets", response_model=list[BudgetRead], tags=["预算"])
+def list_budgets(
+    month: Annotated[str, Query(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")],
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> list[BudgetRead]:
+    return FinanceService(db).list_budgets(user, month)
+
+
+@router.get("/statistics/summary", response_model=SummaryRead, tags=["统计"])
+def statistics_summary(
+    start_at: datetime,
+    end_at: datetime,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> SummaryRead:
+    return FinanceService(db).summary(user, start_at, end_at)
