@@ -9,4 +9,6 @@ __pycache__/
 *.db
 .coverage
 htmlcov/
-
+frontend/node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo
