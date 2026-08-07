@@ -1,0 +1,6 @@
+.venv
+tests
+*.db
+.coverage
+htmlcov
+

@@ -5,6 +5,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core import cache
 from app.core.config import settings
 from app.core.exceptions import AppError, conflict, not_found
 from app.core.security import (
@@ -14,14 +15,18 @@ from app.core.security import (
     hash_token,
     verify_password,
 )
-from app.models import Account, Budget, Category, RefreshSession, Transaction, User
+from app.models import Account, AuditLog, Budget, Category, RefreshSession, Transaction, User
 from app.repositories import FinanceRepository
 from app.schemas import (
     AccountCreate,
     AccountUpdate,
+    AdminSummary,
     BudgetCreate,
     BudgetRead,
+    BudgetUpdate,
     CategoryCreate,
+    CategoryStatistic,
+    CategoryUpdate,
     LoginResponse,
     RegisterRequest,
     SummaryRead,
@@ -29,6 +34,7 @@ from app.schemas import (
     TransactionCreate,
     TransactionResult,
     TransactionUpdate,
+    TrendItem,
     UserRead,
 )
 
@@ -199,6 +205,45 @@ class FinanceService:
             query = query.where(Category.transaction_type == transaction_type)
         return list(self.db.scalars(query.order_by(Category.transaction_type, Category.name)))
 
+    def update_category(self, user: User, category_id: int, data: CategoryUpdate) -> Category:
+        category = self.repo.category(user.id, category_id)
+        if category is None:
+            raise not_found("CATEGORY_NOT_FOUND", "Category was not found")
+        if category.user_id is None:
+            raise AppError(403, "SYSTEM_CATEGORY_READ_ONLY", "System category is read-only")
+        category.name = data.name.strip()
+        category.normalized_name = category.name.casefold()
+        try:
+            self.db.commit()
+        except IntegrityError as exc:
+            self.db.rollback()
+            raise conflict("CATEGORY_ALREADY_EXISTS", "Category already exists") from exc
+        return category
+
+    def archive_category(self, user: User, category_id: int) -> Category:
+        category = self.repo.category(user.id, category_id)
+        if category is None:
+            raise not_found("CATEGORY_NOT_FOUND", "Category was not found")
+        if category.user_id is None:
+            raise AppError(403, "SYSTEM_CATEGORY_READ_ONLY", "System category is read-only")
+        category.status = "archived"
+        self.db.commit()
+        return category
+
+    def delete_category(self, user: User, category_id: int) -> None:
+        category = self.repo.category(user.id, category_id)
+        if category is None:
+            raise not_found("CATEGORY_NOT_FOUND", "Category was not found")
+        if category.user_id is None:
+            raise AppError(403, "SYSTEM_CATEGORY_READ_ONLY", "System category is read-only")
+        used = self.db.scalar(
+            select(Transaction.id).where(Transaction.category_id == category.id).limit(1)
+        )
+        if used:
+            raise conflict("CATEGORY_IN_USE", "Used category must be archived")
+        self.db.delete(category)
+        self.db.commit()
+
     @staticmethod
     def balance_delta(transaction_type: str, amount: Decimal) -> Decimal:
         return amount if transaction_type == "income" else -amount
@@ -206,7 +251,7 @@ class FinanceService:
     def validate_transaction_refs(
         self, user: User, account_id: int, category_id: int, transaction_type: str
     ) -> tuple[Account, Category]:
-        account = self.repo.account(user.id, account_id, active=True)
+        account = self.repo.account(user.id, account_id, active=True, for_update=True)
         if account is None:
             raise not_found("ACCOUNT_NOT_FOUND", "Active account was not found")
         category = self.repo.category(user.id, category_id, active=True)
@@ -231,6 +276,7 @@ class FinanceService:
         self.db.add(transaction)
         self.db.commit()
         self.db.refresh(transaction)
+        cache.invalidate_user(user.id)
         return TransactionResult(transaction=transaction, account_balance=account.current_balance)
 
     def list_transactions(
@@ -266,7 +312,7 @@ class FinanceService:
         new_account, _ = self.validate_transaction_refs(
             user, data.account_id, data.category_id, data.type
         )
-        old_account = self.repo.account(user.id, old.account_id)
+        old_account = self.repo.account(user.id, old.account_id, for_update=True)
         if old_account is None:
             raise not_found("ACCOUNT_NOT_FOUND", "Original account was not found")
         old_account.current_balance -= self.balance_delta(old.type, old.amount)
@@ -275,6 +321,7 @@ class FinanceService:
             setattr(old, field, value)
         old.version += 1
         self.db.commit()
+        cache.invalidate_user(user.id)
         return TransactionResult(transaction=old, account_balance=new_account.current_balance)
 
     def delete_transaction(self, user: User, transaction_id: int, version: int) -> None:
@@ -283,13 +330,14 @@ class FinanceService:
             raise not_found("TRANSACTION_NOT_FOUND", "Transaction was not found")
         if transaction.version != version:
             raise conflict("VERSION_CONFLICT", "Transaction has been updated")
-        account = self.repo.account(user.id, transaction.account_id)
+        account = self.repo.account(user.id, transaction.account_id, for_update=True)
         if account is None:
             raise not_found("ACCOUNT_NOT_FOUND", "Account was not found")
         account.current_balance -= self.balance_delta(transaction.type, transaction.amount)
         transaction.deleted_at = datetime.now(UTC)
         transaction.version += 1
         self.db.commit()
+        cache.invalidate_user(user.id)
 
     def create_budget(self, user: User, data: BudgetCreate) -> Budget:
         category = self.repo.category(user.id, data.category_id, active=True)
@@ -317,16 +365,19 @@ class FinanceService:
         next_month = (start.replace(day=28) + timedelta(days=4)).replace(day=1)
         result = []
         for budget, category_name in budgets:
-            used = self.db.scalar(
-                select(func.coalesce(func.sum(Transaction.amount), 0)).where(
-                    Transaction.user_id == user.id,
-                    Transaction.category_id == budget.category_id,
-                    Transaction.type == "expense",
-                    Transaction.deleted_at.is_(None),
-                    Transaction.occurred_at >= start,
-                    Transaction.occurred_at < next_month,
+            used = (
+                self.db.scalar(
+                    select(func.coalesce(func.sum(Transaction.amount), 0)).where(
+                        Transaction.user_id == user.id,
+                        Transaction.category_id == budget.category_id,
+                        Transaction.type == "expense",
+                        Transaction.deleted_at.is_(None),
+                        Transaction.occurred_at >= start,
+                        Transaction.occurred_at < next_month,
+                    )
                 )
-            ) or ZERO
+                or ZERO
+            )
             remaining = budget.amount - used
             ratio = used / budget.amount
             result.append(
@@ -344,25 +395,48 @@ class FinanceService:
             )
         return result
 
+    def update_budget(self, user: User, budget_id: int, data: BudgetUpdate) -> Budget:
+        budget = self.repo.budget(user.id, budget_id)
+        if budget is None:
+            raise not_found("BUDGET_NOT_FOUND", "Budget was not found")
+        budget.amount = data.amount
+        self.db.commit()
+        cache.invalidate_user(user.id)
+        return budget
+
+    def delete_budget(self, user: User, budget_id: int) -> None:
+        budget = self.repo.budget(user.id, budget_id)
+        if budget is None:
+            raise not_found("BUDGET_NOT_FOUND", "Budget was not found")
+        self.db.delete(budget)
+        self.db.commit()
+        cache.invalidate_user(user.id)
+
     def summary(self, user: User, start_at: datetime, end_at: datetime) -> SummaryRead:
         if end_at <= start_at or end_at - start_at > timedelta(days=366):
             raise AppError(422, "STATISTICS_RANGE_INVALID", "Invalid statistics range")
+        cache_key = f"finance:stats:{user.id}:summary:{start_at.isoformat()}:{end_at.isoformat()}"
+        cached = cache.get(cache_key)
+        if cached:
+            return SummaryRead.model_validate_json(cached)
         rows = self.db.execute(
             select(
                 Transaction.type,
                 func.coalesce(func.sum(Transaction.amount), 0),
                 func.count(Transaction.id),
-            ).where(
+            )
+            .where(
                 Transaction.user_id == user.id,
                 Transaction.deleted_at.is_(None),
                 Transaction.occurred_at >= start_at,
                 Transaction.occurred_at < end_at,
-            ).group_by(Transaction.type)
+            )
+            .group_by(Transaction.type)
         ).all()
         values = {row[0]: (Decimal(row[1]), row[2]) for row in rows}
         income, income_count = values.get("income", (ZERO, 0))
         expense, expense_count = values.get("expense", (ZERO, 0))
-        return SummaryRead(
+        result = SummaryRead(
             income=income,
             expense=expense,
             balance_change=income - expense,
@@ -370,3 +444,131 @@ class FinanceService:
             start_at=start_at,
             end_at=end_at,
         )
+        cache.set_value(cache_key, result.model_dump_json())
+        return result
+
+    def category_statistics(
+        self, user: User, start_at: datetime, end_at: datetime, transaction_type: str
+    ) -> list[CategoryStatistic]:
+        rows = self.db.execute(
+            select(
+                Category.id,
+                Category.name,
+                func.sum(Transaction.amount),
+                func.count(Transaction.id),
+            )
+            .join(Transaction, Transaction.category_id == Category.id)
+            .where(
+                Transaction.user_id == user.id,
+                Transaction.deleted_at.is_(None),
+                Transaction.type == transaction_type,
+                Transaction.occurred_at >= start_at,
+                Transaction.occurred_at < end_at,
+            )
+            .group_by(Category.id, Category.name)
+            .order_by(func.sum(Transaction.amount).desc())
+        ).all()
+        total = sum((Decimal(row[2]) for row in rows), ZERO)
+        return [
+            CategoryStatistic(
+                category_id=row[0],
+                category_name=row[1],
+                amount=Decimal(row[2]),
+                count=row[3],
+                ratio=Decimal(row[2]) / total if total else ZERO,
+            )
+            for row in rows
+        ]
+
+    def trend(self, user: User, start_month: str, end_month: str) -> list[TrendItem]:
+        start = datetime.fromisoformat(f"{start_month}-01T00:00:00+00:00")
+        end_start = datetime.fromisoformat(f"{end_month}-01T00:00:00+00:00")
+        after_end = (end_start.replace(day=28) + timedelta(days=4)).replace(day=1)
+        month_count = (after_end.year - start.year) * 12 + after_end.month - start.month
+        if after_end <= start or month_count > 24:
+            raise AppError(422, "STATISTICS_RANGE_TOO_LARGE", "Trend range must be 1-24 months")
+        month_expression = (
+            func.date_format(Transaction.occurred_at, "%Y-%m")
+            if self.db.bind and self.db.bind.dialect.name == "mysql"
+            else func.strftime("%Y-%m", Transaction.occurred_at)
+        )
+        rows = self.db.execute(
+            select(
+                month_expression,
+                Transaction.type,
+                func.sum(Transaction.amount),
+            )
+            .where(
+                Transaction.user_id == user.id,
+                Transaction.deleted_at.is_(None),
+                Transaction.occurred_at >= start,
+                Transaction.occurred_at < after_end,
+            )
+            .group_by(month_expression, Transaction.type)
+        ).all()
+        values = {(row[0], row[1]): Decimal(row[2]) for row in rows}
+        result = []
+        cursor = start
+        while cursor < after_end:
+            month = cursor.strftime("%Y-%m")
+            income = values.get((month, "income"), ZERO)
+            expense = values.get((month, "expense"), ZERO)
+            result.append(
+                TrendItem(
+                    month=month,
+                    income=income,
+                    expense=expense,
+                    balance_change=income - expense,
+                )
+            )
+            cursor = (cursor.replace(day=28) + timedelta(days=4)).replace(day=1)
+        return result
+
+
+class AdminService:
+    def __init__(self, db: Session) -> None:
+        self.db = db
+
+    def users(self, status: str | None = None) -> list[User]:
+        query = select(User)
+        if status:
+            query = query.where(User.status == status)
+        return list(self.db.scalars(query.order_by(User.created_at.desc())))
+
+    def update_user_status(
+        self, actor: User, user_id: int, status: str, request_id: str | None
+    ) -> User:
+        user = self.db.get(User, user_id)
+        if user is None:
+            raise not_found("USER_NOT_FOUND", "User was not found")
+        if actor.id == user.id and status == "disabled":
+            raise conflict("CANNOT_DISABLE_SELF", "Administrator cannot disable current account")
+        user.status = status
+        user.token_version += 1
+        self.db.add(
+            AuditLog(
+                actor_id=actor.id,
+                action="user.status.update",
+                resource_type="user",
+                resource_id=user.id,
+                request_id=request_id,
+                created_at=datetime.now(UTC),
+            )
+        )
+        self.db.commit()
+        return user
+
+    def summary(self) -> AdminSummary:
+        return AdminSummary(
+            users=self.db.scalar(select(func.count()).select_from(User)) or 0,
+            active_users=self.db.scalar(select(func.count()).where(User.status == "active")) or 0,
+            disabled_users=self.db.scalar(select(func.count()).where(User.status == "disabled"))
+            or 0,
+            accounts=self.db.scalar(select(func.count()).select_from(Account)) or 0,
+            transactions=self.db.scalar(select(func.count()).select_from(Transaction)) or 0,
+            budgets=self.db.scalar(select(func.count()).select_from(Budget)) or 0,
+        )
+
+    def audit_logs(self) -> list[AuditLog]:
+        query = select(AuditLog).order_by(AuditLog.created_at.desc()).limit(100)
+        return list(self.db.scalars(query))

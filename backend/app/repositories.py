@@ -11,10 +11,19 @@ class FinanceRepository:
     def user(self, user_id: int) -> User | None:
         return self.db.get(User, user_id)
 
-    def account(self, user_id: int, account_id: int, *, active: bool = False) -> Account | None:
+    def account(
+        self,
+        user_id: int,
+        account_id: int,
+        *,
+        active: bool = False,
+        for_update: bool = False,
+    ) -> Account | None:
         query = select(Account).where(Account.id == account_id, Account.user_id == user_id)
         if active:
             query = query.where(Account.status == "active")
+        if for_update:
+            query = query.with_for_update()
         return self.db.scalar(query)
 
     def category(self, user_id: int, category_id: int, *, active: bool = False) -> Category | None:
@@ -45,4 +54,3 @@ class FinanceRepository:
         return select(Transaction).where(
             Transaction.user_id == user_id, Transaction.deleted_at.is_(None)
         )
-

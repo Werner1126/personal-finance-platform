@@ -86,6 +86,11 @@ class CategoryRead(BaseModel):
     is_system: bool = False
 
 
+class CategoryUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=80)
+
+
 class TransactionCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     account_id: int
@@ -145,6 +150,26 @@ class BudgetRead(BaseModel):
     status: str
 
 
+class BudgetUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    amount: Money = Field(gt=0, max_digits=19, decimal_places=4)
+
+
+class CategoryStatistic(BaseModel):
+    category_id: int
+    category_name: str
+    amount: Money
+    count: int
+    ratio: Decimal
+
+
+class TrendItem(BaseModel):
+    month: str
+    income: Money
+    expense: Money
+    balance_change: Money
+
+
 class SummaryRead(BaseModel):
     income: Money
     expense: Money
@@ -159,3 +184,27 @@ class Page(BaseModel):
     page: int
     page_size: int
     total: int
+
+
+class UserStatusUpdate(BaseModel):
+    status: Literal["active", "disabled"]
+
+
+class AdminSummary(BaseModel):
+    users: int
+    active_users: int
+    disabled_users: int
+    accounts: int
+    transactions: int
+    budgets: int
+
+
+class AuditLogRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    actor_id: int | None
+    action: str
+    resource_type: str
+    resource_id: int | None
+    request_id: str | None
+    created_at: datetime
